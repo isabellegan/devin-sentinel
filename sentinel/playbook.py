@@ -51,7 +51,7 @@ async def ensure_playbook() -> str | None:
     headers = {"Authorization": f"Bearer {settings.DEVIN_API_KEY}"}
     r = await http.request("GET", f"{base}/playbooks", headers=headers, raise_for_status=False)
     if r.status_code == 200:
-        items = r.json() if isinstance(r.json(), list) else r.json().get("playbooks", [])
+        items = r.json() if isinstance(r.json(), list) else r.json().get("items", r.json().get("playbooks", []))
         for p in items:
             if p.get("title") == settings.PLAYBOOK_TITLE:
                 await store.kv_set("playbook_id", p["playbook_id"])
