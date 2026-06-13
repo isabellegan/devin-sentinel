@@ -2,9 +2,13 @@
 
   POST /v3/organizations/{org}/sessions               create remediation session
   GET  /v3/organizations/{org}/sessions/{id}          poll lifecycle
-  POST /v3/organizations/{org}/sessions/{id}/messages nudge
+  POST /v3/organizations/{org}/sessions/{id}/messages nudge / self-heal feedback
   POST /v3/organizations/{org}/pr-reviews             trigger Devin Review (2nd agent)
-  GET  /v3/organizations/{org}/pr-reviews?pr_url=     poll review status
+  GET  /v3/organizations/{org}/pr-reviews?pr_url=     poll review status + verdict
+
+The review verdict (approve / request_changes) closes the actor-critic loop: when
+the critic requests changes, its comments are POSTed back to the original session's
+/messages endpoint and the run reverts to 'revising' — no human in the middle.
 
 Sessions carry a structured_output_schema so Devin reports a machine-readable
 outcome — metrics come from the API contract, not log scraping.
@@ -79,7 +83,7 @@ class SimulatedDevinClient:
 
     def __init__(self):
         self._sessions: dict[str, dict] = {}
-        self._reviews: dict[str, int] = {}
+        self._reviews: dict[str, dict] = {}
 
     async def create_session(self, prompt: str, title: str, tags: list[str],
                              playbook_id: str | None = None) -> dict:
@@ -108,21 +112,39 @@ class SimulatedDevinClient:
                                       "tests_run": "targeted suite (simulated)"}}
 
     async def send_message(self, session_id: str, message: str):
-        if random.random() < 0.5:
-            self._sessions[session_id]["fail"] = False
+        # any inbound message (nudge or self-heal feedback) un-sticks the session
+        self._sessions[session_id]["fail"] = False
 
     async def trigger_review(self, pr_url: str) -> dict:
-        self._reviews[pr_url] = 0
+        rev = self._reviews.setdefault(pr_url, {"round": 0, "polls": 0})
+        rev["round"] += 1
+        rev["polls"] = 0
         return {"status": "pending", "pr_number": 0, "repo_path": settings.TARGET_REPO,
                 "commit_sha": "sim", "created_at": "now"}
 
     async def get_review(self, pr_url: str) -> dict | None:
-        if pr_url not in self._reviews:
+        rev = self._reviews.get(pr_url)
+        if rev is None:
             return None
-        self._reviews[pr_url] += 1
-        status = ["pending", "running", "completed"][min(self._reviews[pr_url] - 1, 2)]
-        return {"status": status, "pr_number": 0, "repo_path": settings.TARGET_REPO,
-                "commit_sha": "sim", "created_at": "now"}
+        rev["polls"] += 1
+        if rev["polls"] < 3:
+            status = ["pending", "running"][rev["polls"] - 1]
+            return {"status": status, "pr_number": 0, "repo_path": settings.TARGET_REPO}
+        # SIM_REVIEW_CHANGES controls the critic: '0' always approves; '1' requests changes
+        # on the first round then approves the rework (demos the self-heal happy path);
+        # 'always' never approves (demos bounded escalation to a human).
+        mode = os.getenv("SIM_REVIEW_CHANGES", "0").lower()
+        wants_changes = mode == "always" or (mode in ("1", "true", "yes") and rev["round"] == 1)
+        if wants_changes:
+            return {"status": "completed", "verdict": "request_changes",
+                    "pr_number": 0, "repo_path": settings.TARGET_REPO,
+                    "summary": "Lockfile was hand-edited instead of regenerated.",
+                    "comments": [{"path": "requirements/base.txt",
+                                  "body": "Regenerate the compiled requirements with "
+                                          "`uv pip compile` rather than editing pins by hand."}]}
+        return {"status": "completed", "verdict": "approve",
+                "pr_number": 0, "repo_path": settings.TARGET_REPO,
+                "summary": "Minimal, correct version bump; lockfile regenerated. LGTM."}
 
 
 def get_client():

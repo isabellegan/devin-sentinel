@@ -59,9 +59,21 @@ funnel on screen. Point at the triage split immediately — lead with the Flask 
   "No log scraping. The API contract *is* the integration."
 - PR opens → `pull_request` webhook → second agent: Devin Review triggered via the
   pr-reviews API. Show the review comments landing on the PR before any human looks.
+- **The closing beat — self-healing (run the sim with `SIM_REVIEW_CHANGES=1`).** "Watch
+  what happens when the reviewer *isn't* happy." The review returns `request_changes`;
+  Sentinel doesn't page anyone — it POSTs the review's comments straight back into the
+  original session (`/messages`) and the run flips to **`revising`** on the dashboard.
+  Devin reworks, pushes, the review re-runs, and it approves — two agents resolving their
+  own disagreement. "This is the difference between brittle automation that halts at the
+  first failure and an actor-critic loop. And it only works because Devin is a *stateful*
+  primitive — I'm holding the `session_id` for the whole ticket and reopening that exact
+  context, not firing one-shot tasks. The loop is bounded: after `MAX_REVIEW_REVISIONS`
+  it escalates to a human, fail-safe."
 
 **2:50–3:40 — OBSERVABILITY ("how do I know it's working?").**
-Walk the funnel: findings → issues → sessions → PRs → *Devin-reviewed* → **merged**.
+Walk the funnel: findings → issues → sessions → PRs → *Devin-reviewed* → **merged**,
+with the "self-heal rework rounds" KPI showing how often the agents corrected each other
+before a human was needed.
 "Merged is the number I report — a PR that never merges remediated nothing." Success
 rate over terminal sessions, minutes-to-done, queue depth (the concurrency guardrail is
 visible, not hidden), and total ACUs — so every remediated CVE has a dollar figure next
@@ -71,8 +83,9 @@ to it. Blocked sessions escalate with a label and a session link; nothing silent
 following Superset's compiled-requirements workflow and running the right auth tests.
 And the architecture is only *possible* because Devin is a primitive with an API
 contract: I can attach an org playbook, cap its budget, demand structured output, point
-a second Devin at the first one's PR, and nudge a stuck session programmatically. The
-orchestrator is thin on purpose — Devin is the engine, not a helper."
+a second Devin at the first one's PR, feed that review's verdict back into the maker, and
+nudge a stuck session programmatically. The orchestrator is thin on purpose — Devin is
+the engine, not a helper."
 
 **4:30–5:00 — WHEN.** "Everything you saw is already webhook-native, so scaling is
 additive: point the customer's Snyk/Wiz webhooks at the same endpoint — `alerts.py` is

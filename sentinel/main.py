@@ -6,6 +6,7 @@ Webhook events handled at POST /webhook/github (HMAC, fail-closed):
   issues (labeled devin-fix)                         -> dispatch (the human override)
   pull_request (opened/synchronize)                  -> Devin Review (second agent)
   pull_request (closed & merged)                     -> run marked 'merged'
+  pull_request_review (changes_requested)            -> self-healing rework loop
 
 Loops (asyncio tasks, no thread schedulers):
   poll   every POLL_INTERVAL_SEC — sessions, reviews, queue drain
@@ -124,6 +125,15 @@ async def github_webhook(request: Request,
     if x_github_event == "pull_request":
         asyncio.create_task(orchestrator.handle_pr_event(action, payload.get("pull_request", {})))
         return {"ok": True, "pr_event": action}
+
+    if x_github_event == "pull_request_review":
+        review = payload.get("review", {})
+        if action == "submitted" and (review.get("state") or "").lower() == "changes_requested":
+            await store.log_event("webhook.pr_review", action=action, state=review.get("state"))
+            asyncio.create_task(orchestrator.handle_native_review(
+                payload.get("pull_request", {}), review))
+            return {"ok": True, "self_heal": "triggered"}
+        return {"ok": True, "ignored": action}
 
     return {"ok": True, "ignored_event": x_github_event}
 

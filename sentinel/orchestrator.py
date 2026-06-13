@@ -15,6 +15,15 @@ Remediation:
   poll()              advances sessions, drains the queue, polls Devin Reviews
   handle_pr_event()   PR opened -> trigger Devin Review (second agent)
                       PR merged -> run state 'merged' (the metric that matters)
+
+Self-healing review loop (actor-critic):
+  _poll_reviews()     review verdict 'approve' -> ready for human merge;
+                      'request_changes'/'errored' -> _self_heal()
+  _self_heal()        POST the critic's comments back to the ORIGINAL session, revert
+                      the run to 'revising', and let the next PR push re-trigger review.
+                      Bounded by MAX_REVIEW_REVISIONS, then escalates to a human.
+  handle_native_review() same loop, driven by GitHub pull_request_review webhooks
+                      (a human — or Devin posting as a PR review — requesting changes).
 """
 import asyncio
 import time
@@ -233,23 +242,111 @@ async def request_review(run: dict):
         await store.log_event("review.error", pr=run["pr_url"], error=str(e)[:200])
 
 
+def _review_verdict(review: dict) -> tuple[str, str]:
+    """Normalize a Devin Review payload to (verdict, feedback_text).
+
+    verdict ∈ {pending, approve, request_changes, errored}. The API exposes a
+    coarse `status` plus a `verdict`/`decision`; we tolerate either field name."""
+    status = (review.get("status") or "").lower()
+    if status == "errored":
+        return "errored", review.get("error") or "The review agent errored."
+    if status != "completed":
+        return "pending", ""
+    verdict = (review.get("verdict") or review.get("decision") or "approve").lower()
+    if verdict in ("request_changes", "changes_requested", "rejected", "reject"):
+        parts = []
+        for c in review.get("comments") or []:
+            if isinstance(c, dict):
+                loc = c.get("path") or c.get("file") or ""
+                body = c.get("body") or c.get("comment") or ""
+                parts.append(f"- `{loc}`: {body}" if loc else f"- {body}")
+            else:
+                parts.append(f"- {c}")
+        text = (review.get("summary", "") + ("\n" + "\n".join(parts) if parts else "")).strip()
+        return "request_changes", text or "Changes requested (no detail provided)."
+    return "approve", review.get("summary", "")
+
+
+async def _approve(run: dict):
+    await store.update_run(run["id"], review_status="approved")
+    await store.log_event("review.approved", pr=run["pr_url"], issue=run["issue_number"])
+    if not settings.DRY_RUN:
+        await gh.set_labels(run["issue_number"], add=[settings.LABEL_REVIEWED])
+        await gh.comment(run["issue_number"],
+                         f"✅ **Devin Review approved** {run['pr_url']} — ready for human merge.")
+
+
+async def _self_heal(run_id: int, feedback: str, source: str):
+    """Actor-critic rework: feed the critic's comments back into the original session.
+
+    Only revives a run that actually produced a PR (state pr_open/done); skips runs
+    already revising (de-dupes the Devin-poll and GitHub-webhook paths firing together),
+    and escalates to a human once MAX_REVIEW_REVISIONS autonomous rounds are spent."""
+    if not settings.ENABLE_SELF_HEAL:
+        return
+    run = await store.run_by_id(run_id)
+    if not run or run["state"] not in ("pr_open", "done"):
+        return  # nothing to revise, or already being reworked
+    revisions = (run.get("revisions") or 0) + 1
+
+    if revisions > settings.MAX_REVIEW_REVISIONS:
+        await store.update_run(run["id"], state="blocked",
+                               review_status="changes_requested", revisions=revisions)
+        await store.log_event("review.escalated", pr=run["pr_url"],
+                              issue=run["issue_number"], rounds=revisions - 1, source=source)
+        if not settings.DRY_RUN:
+            await gh.set_labels(run["issue_number"], add=[settings.LABEL_BLOCKED],
+                                remove=[settings.LABEL_REVIEWED, settings.LABEL_PR_OPEN])
+            await gh.comment(run["issue_number"],
+                f"🟠 **Self-healing exhausted.** Devin Review still requested changes after "
+                f"{settings.MAX_REVIEW_REVISIONS} automated rework round(s) — handing to a human.\n\n"
+                f"PR: {run['pr_url']}")
+        return
+
+    await devin.send_message(run["session_id"],
+        "SECONDARY REVIEW — CHANGES REQUESTED (automated message from Sentinel; do NOT close "
+        "this session). A separate Devin review agent reviewed your pull request and requested "
+        "the changes below. Address every point, re-run the relevant tests, and push the fixes to "
+        "the same PR branch. Stay strictly within the attached playbook — do not broaden scope.\n\n"
+        f"Pull request: {run['pr_url']}\n\nReview feedback:\n{feedback}")
+    await store.update_run(run["id"], state="revising",
+                           review_status="changes_requested", revisions=revisions)
+    await store.log_event("session.revising", session=run["session_id"], pr=run["pr_url"],
+                          issue=run["issue_number"], round=revisions, source=source)
+    if not settings.DRY_RUN:
+        await gh.set_labels(run["issue_number"], add=[settings.LABEL_IN_PROGRESS],
+                            remove=[settings.LABEL_REVIEWED])
+        await gh.comment(run["issue_number"],
+            f"🔁 **Self-healing loop — round {revisions}/{settings.MAX_REVIEW_REVISIONS}.** "
+            f"Devin Review requested changes; the feedback was fed straight back into the "
+            f"original session `{run['session_id']}` for automatic rework — no human needed yet.\n\n"
+            f"> {feedback[:600]}")
+
+
 async def _poll_reviews():
     for run in await store.runs_awaiting_review():
         review = await devin.get_review(run["pr_url"])
         if not review:
             continue
-        status = review.get("status")
-        if status != run.get("review_status"):
-            await store.update_run(run["id"], review_status=status)
-            if status == "completed":
-                await store.log_event("review.completed", pr=run["pr_url"])
-                if not settings.DRY_RUN:
-                    await gh.set_labels(run["issue_number"], add=[settings.LABEL_REVIEWED])
-                    await gh.comment(run["issue_number"],
-                                     f"🔍 **Devin Review completed** on {run['pr_url']} — "
-                                     "see the review comments on the PR before merging.")
-            elif status == "errored":
-                await store.log_event("review.errored", pr=run["pr_url"])
+        verdict, feedback = _review_verdict(review)
+        if verdict == "pending":
+            status = (review.get("status") or "pending").lower()
+            if status != run.get("review_status"):
+                await store.update_run(run["id"], review_status=status)
+        elif verdict == "approve":
+            await _approve(run)
+        elif verdict == "request_changes":
+            await store.log_event("review.changes_requested", pr=run["pr_url"],
+                                  issue=run["issue_number"])
+            await _self_heal(run["id"], feedback, source="devin_review")
+        elif verdict == "errored":
+            await store.update_run(run["id"], review_status="errored")
+            await store.log_event("review.errored", pr=run["pr_url"])
+            if not settings.DRY_RUN:
+                await gh.set_labels(run["issue_number"], add=[settings.LABEL_BLOCKED],
+                                    remove=[settings.LABEL_PR_OPEN])
+                await gh.comment(run["issue_number"],
+                                 f"🔴 Devin Review errored on {run['pr_url']} — needs a human look.")
 
 
 async def handle_pr_event(action: str, pr: dict):
@@ -265,6 +362,19 @@ async def handle_pr_event(action: str, pr: dict):
     elif action == "closed" and pr.get("merged"):
         await store.update_run(run["id"], state="merged")
         await store.log_event("pr.merged", pr=pr_url, issue=run["issue_number"])
+
+
+async def handle_native_review(pr: dict, review: dict):
+    """GitHub pull_request_review webhook with state 'changes_requested' — from a human
+    reviewer, or from Devin posting its critique as a native PR review. Same self-heal."""
+    run = await store.run_for_pr(pr.get("html_url", ""))
+    if not run:
+        return
+    reviewer = (review.get("user") or {}).get("login", "reviewer")
+    feedback = (review.get("body") or "").strip() or "Changes requested (see PR review comments)."
+    await store.log_event("review.native_changes_requested", pr=run["pr_url"],
+                          issue=run["issue_number"], reviewer=reviewer)
+    await _self_heal(run["id"], f"(from @{reviewer})\n{feedback}", source="github_review")
 
 
 # ---------- the loop ----------

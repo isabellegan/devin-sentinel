@@ -14,6 +14,11 @@ class Settings:
     DEVIN_PLAYBOOK_ID = os.getenv("DEVIN_PLAYBOOK_ID", "")  # optional override; auto-created if empty
     PLAYBOOK_TITLE = os.getenv("PLAYBOOK_TITLE", "Superset Dependency Remediation")
     ENABLE_DEVIN_REVIEW = _bool("ENABLE_DEVIN_REVIEW", "true")
+    # Self-healing review loop: when the review agent (or a human) requests changes,
+    # feed the feedback back into the original session for automatic rework. Cap the
+    # number of autonomous rounds before escalating to a human.
+    ENABLE_SELF_HEAL = _bool("ENABLE_SELF_HEAL", "true")
+    MAX_REVIEW_REVISIONS = int(os.getenv("MAX_REVIEW_REVISIONS", "2"))
 
     # --- GitHub ---
     GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")            # PAT with repo + security_events on the fork

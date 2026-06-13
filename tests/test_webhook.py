@@ -1,7 +1,9 @@
 """Webhook security + idempotency + lifecycle, against the real ASGI app."""
+import asyncio
 import hashlib
 import hmac
 import json
+import os
 import time
 
 from fastapi.testclient import TestClient
@@ -67,3 +69,81 @@ def test_dependabot_alert_to_session_to_merge():
                                   "pull_request": {"html_url": pr_url, "merged": True}}, "a3")
         m = c.get("/api/metrics").json()
         assert m["prs_merged"] >= 1
+
+
+def _run_for(client, issue_number):
+    return next((r for r in client.get("/api/runs").json()
+                 if r["issue_number"] == issue_number), None)
+
+
+def test_self_healing_review_loop():
+    """Critic requests changes -> feedback fed back to the original session -> rework ->
+    re-review approves. The actor-critic loop closes without a human."""
+    from sentinel import orchestrator
+
+    os.environ["SIM_REVIEW_CHANGES"] = "1"  # first review round requests changes
+    try:
+        with TestClient(app) as c:
+            _post(c, "issues", {"action": "labeled", "label": {"name": "devin-fix"},
+                                "issue": {"number": 42, "title": "bump pyjwt", "labels": []}}, "h1")
+
+            # 1) drive the session to a PR and the first review to 'changes_requested',
+            #    which must flip the run into the 'revising' state with one rework round
+            deadline, run = time.time() + 15, None
+            while time.time() < deadline:
+                asyncio.run(orchestrator.poll())
+                run = _run_for(c, 42)
+                if run and run["state"] == "revising":
+                    break
+            assert run and run["state"] == "revising", "self-heal never reverted to revising"
+            assert run["revisions"] == 1
+            pr_url = run["pr_url"]
+            assert pr_url
+
+            # 2) the reworked push (PR synchronize) re-triggers review -> approval
+            _post(c, "pull_request",
+                  {"action": "synchronize", "pull_request": {"html_url": pr_url}}, "h2")
+            deadline, approved = time.time() + 15, False
+            while time.time() < deadline:
+                asyncio.run(orchestrator.poll())
+                run = _run_for(c, 42)
+                if run["review_status"] == "approved":
+                    approved = True
+                    break
+            assert approved, "re-review never approved after rework"
+
+            m = c.get("/api/metrics").json()
+            assert m["self_heal_rounds"] >= 1
+            assert m["runs_revised"] >= 1
+    finally:
+        os.environ["SIM_REVIEW_CHANGES"] = "0"
+
+
+def test_native_pr_review_requests_changes_triggers_self_heal():
+    """A GitHub pull_request_review with state=changes_requested also drives the loop."""
+    from sentinel import orchestrator
+
+    with TestClient(app) as c:
+        _post(c, "issues", {"action": "labeled", "label": {"name": "devin-fix"},
+                            "issue": {"number": 77, "title": "bump flask-cors", "labels": []}}, "n1")
+        deadline, pr_url = time.time() + 15, None
+        while time.time() < deadline and not pr_url:
+            asyncio.run(orchestrator.poll())
+            run = _run_for(c, 77)
+            pr_url = run["pr_url"] if run else None
+        assert pr_url
+
+        r = _post(c, "pull_request_review",
+                  {"action": "submitted",
+                   "review": {"state": "changes_requested", "body": "Pin is too loose.",
+                              "user": {"login": "senior-ic"}},
+                   "pull_request": {"html_url": pr_url}}, "n2")
+        assert r.json().get("self_heal") == "triggered"
+        # the handler runs as a background task; pump the loop until it applies
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            run = _run_for(c, 77)
+            if run and run["state"] == "revising":
+                break
+        assert run and run["state"] == "revising"
+        assert run["revisions"] == 1

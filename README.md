@@ -1,6 +1,6 @@
 # Devin Sentinel
 
-**Webhook-native vulnerability remediation for Apache Superset, with Devin as the engineer of record — and a second Devin reviewing its work.**
+**Webhook-native vulnerability remediation for Apache Superset, with Devin as the engineer of record, a second Devin reviewing its work, and the two of them resolving review feedback between themselves before a human is involved.**
 
 Sentinel closes the loop that most security tooling leaves open. GitHub already detects
 vulnerable dependencies (Dependabot) and vulnerable code (code scanning); what's missing
@@ -14,12 +14,15 @@ and opens a PR. Sentinel makes the alert itself that engineer's dispatch:
 │ code_scanning_alert  │           │ issue → dispatch         │  playbook │ session      │
 │ issues (devin-fix)   │           │                          │  attached │      │ PR    │
 │ pull_request         │ ────────▶ │ PR opened → 2nd agent ───┼─────────▶ │ Devin Review │
-└──────────────────────┘           │ PR merged → remediated   │ pr-reviews│ (reviewer)   │
-        ▲                          └────────────┬─────────────┘           └──────────────┘
-        │ REST backfill on startup              │
-        │ (webhooks only fire for NEW alerts)   ▼
-        └── local pip-audit/npm audit     SQLite event log → dashboard
-            fallback for forks            (funnel, success rate, merge rate, ACU spend)
+│ pull_request_review  │           │ PR merged → remediated   │ pr-reviews│ (reviewer)   │
+└──────────────────────┘           │                          │           └──────┬───────┘
+        ▲                          │ request_changes? feed     │  messages         │
+        │ REST backfill on startup │ comments back to session ◀┼───────────────────┘
+        │ (webhooks fire for NEW)  │   → run = 'revising'      │  (self-healing actor-critic loop)
+        │                          └────────────┬─────────────┘
+        └── local pip-audit/npm audit           ▼
+            fallback for forks      SQLite event log → dashboard
+                                    (funnel, success rate, merge rate, self-heal rounds, ACU spend)
 ```
 
 ## The pipeline
@@ -49,10 +52,19 @@ and opens a PR. Sentinel makes the alert itself that engineer's dispatch:
    Review** (`POST /pr-reviews`) on the PR the first session opened — a second agent
    verifies the change before any human looks at it. New commits (`synchronize`)
    re-trigger the review on the new head.
-5. **Close the loop.** `pull_request: closed (merged)` marks the run **merged** — the
+5. **Self-heal (actor-critic loop).** When the review verdict is **`request_changes`**
+   (or a human submits a `pull_request_review` requesting changes), Sentinel doesn't stop
+   and page a person. It extracts the review comments and POSTs them straight back into
+   the **original session** (`POST /sessions/{id}/messages`): *"the reviewer requested
+   these changes — fix them, re-run the tests, push to the same PR."* The run reverts to
+   **`revising`**; the reworked push re-triggers review; the cycle repeats until the critic
+   approves or `MAX_REVIEW_REVISIONS` rounds are spent, at which point — and only then — it
+   escalates to a human (`devin-blocked`). The maker and the checker resolve their own
+   disagreements; the human sees the PR once it's already passed AI review.
+6. **Close the loop.** `pull_request: closed (merged)` marks the run **merged** — the
    metric that matters. A `dependabot_alert: fixed` event auto-closes the tracking issue.
-6. **Observe.** Dashboard at `/`: findings → issues → sessions → PRs → reviewed → merged,
-   success rate, average minutes to done, queue depth, total ACU spend.
+7. **Observe.** Dashboard at `/`: findings → issues → sessions → PRs → reviewed → merged,
+   success rate, average minutes to done, self-heal rework rounds, queue depth, ACU spend.
 
 ## The remediation procedure lives in a Playbook, not in this codebase
 
@@ -80,9 +92,15 @@ open http://localhost:8000                      # dashboard (startup scan finds 
 ./scripts/demo_pr_merged.sh <pr_url_from_dashboard>   # merge event → "remediated"
 ```
 
+To watch the **self-healing loop** in the simulator, start with `SIM_REVIEW_CHANGES=1`:
+the first review of each PR returns `request_changes`, Sentinel feeds the comments back
+into the session, the run flips to `revising`, and the next review approves — visible as
+the `session.revising` events and the "self-heal rework rounds" KPI on the dashboard.
+
 `SIMULATE=true` swaps the Devin client for a state machine mimicking the full session
-*and review* lifecycle (including the stuck-session/nudge path). `DRY_RUN=true` never
-writes to GitHub. Dashboard, metrics, queue, and event log are fully live.
+*and review* lifecycle (the stuck-session/nudge path *and* the request-changes → rework →
+approve path). `DRY_RUN=true` never writes to GitHub. Dashboard, metrics, queue, and
+event log are fully live.
 
 ## Real mode — setup checklist
 
@@ -91,12 +109,18 @@ writes to GitHub. Dashboard, metrics, queue, and event log are fully live.
 2. **GitHub fine-grained PAT** on the fork — Issues: RW, Pull requests: R, Dependabot
    alerts: R → `GITHUB_TOKEN`.
 3. **Devin service user** with `ManageOrgSessions`, `ManageAccountPlaybooks`,
-   `UseReviewManual` → `DEVIN_API_KEY` (`cog_…`) + `DEVIN_ORG_ID`.
+   `UseReviewManual` → `DEVIN_API_KEY` (`cog_…`) + `DEVIN_ORG_ID`. Sanity-check the key
+   and read back your `org_id` with the top-level self endpoint (note: **not** scoped
+   under `/organizations/{id}`):
+   ```bash
+   curl -H "Authorization: Bearer $DEVIN_API_KEY" https://api.devin.ai/v3/self
+   ```
 4. **Devin ↔ GitHub:** install Devin's GitHub integration on the fork so sessions can
    clone and push.
 5. **Webhook** on the fork → `https://<host>/webhook/github`, content type JSON,
    secret = `WEBHOOK_SECRET`, events: *Dependabot alerts, Code scanning alerts, Issues,
-   Pull requests*. Local demo: `npx smee -u https://smee.io/<ch> -t http://localhost:8000/webhook/github`.
+   Pull requests, Pull request reviews* (the last one feeds the self-healing loop).
+   Local demo: `npx smee -u https://smee.io/<ch> -t http://localhost:8000/webhook/github`.
 6. `docker compose up -d`
 
 ## API
@@ -121,8 +145,12 @@ writes to GitHub. Dashboard, metrics, queue, and event log are fully live.
 - **The API contract is the integration.** `structured_output_schema` in,
   `structured_output` + `pull_requests` + `acus_consumed` out, mapped straight into the
   SQLite event log that powers the dashboard. No log scraping, no screen-reading.
-- **Two agents, one trust boundary.** The remediation session writes; Devin Review reads
-  and critiques; a human merges. Reviews re-trigger on every new head commit.
+- **Two agents that resolve their own disputes.** The remediation session writes; Devin
+  Review critiques; and when the critic requests changes, its comments go *back to the
+  maker* — not to a human. Devin is a **stateful primitive**: Sentinel holds the
+  `session_id` for the life of the ticket and reopens the same context to iterate, rather
+  than firing one-shot tasks. The loop is bounded (`MAX_REVIEW_REVISIONS`) and fails safe
+  to a human. A human merges. Reviews re-trigger on every new head commit.
 - **Production hygiene throughout.** Fully async I/O (`httpx` + `aiosqlite`, asyncio
   loops — no thread pools blocking the event loop under webhook bursts); fail-closed
   HMAC verification; `X-GitHub-Delivery` idempotency; a *persisted* dispatch queue so
@@ -136,8 +164,10 @@ writes to GitHub. Dashboard, metrics, queue, and event log are fully live.
 pip install -r requirements.txt pytest && python -m pytest tests -q
 ```
 Covers the triage policy (including the open-ended-range/hidden-major-bump case),
-webhook HMAC rejection, delivery-ID idempotency, and a full simulated
-alert → session → PR → merge lifecycle against the real ASGI app.
+webhook HMAC rejection, delivery-ID idempotency, a full simulated
+alert → session → PR → merge lifecycle, and the **self-healing review loop** (both the
+Devin-Review `request_changes` path and a native `pull_request_review` from a human) —
+all against the real ASGI app.
 
 ## Repository layout
 
@@ -150,7 +180,7 @@ sentinel/
   github_client.py issues, labels, comments, Dependabot REST backfill
   devin_client.py  Devin v3: sessions, messages, playbooks attach, PR reviews (+simulator)
   playbook.py      ensures the org Playbook exists; the procedure lives in Devin
-  orchestrator.py  file → dispatch → poll → review → merge state machine
+  orchestrator.py  file → dispatch → poll → review → self-heal → merge state machine
   store.py         aiosqlite: findings, runs, queue, deliveries, events, metrics
   dashboard.py     single-file console UI
   main.py          FastAPI app: webhook router, asyncio loops

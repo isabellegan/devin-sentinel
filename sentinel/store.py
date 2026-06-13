@@ -27,12 +27,13 @@ CREATE TABLE IF NOT EXISTS runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   issue_number INTEGER, fingerprint TEXT,
   session_id TEXT, session_url TEXT,
-  state TEXT,                 -- dispatched|running|pr_open|done|merged|blocked|failed|timeout
+  state TEXT,                 -- dispatched|running|pr_open|revising|done|merged|blocked|failed|timeout
   pr_url TEXT, acus REAL DEFAULT 0,
-  review_status TEXT,         -- requested|pending|running|completed|errored
+  review_status TEXT,         -- requested|pending|running|approved|changes_requested|errored
   structured_output TEXT,
   created_at REAL, updated_at REAL, finished_at REAL, merged_at REAL,
-  nudged INTEGER DEFAULT 0
+  nudged INTEGER DEFAULT 0,
+  revisions INTEGER DEFAULT 0 -- self-healing rework rounds driven by review feedback
 );
 CREATE TABLE IF NOT EXISTS queue (
   issue_number INTEGER PRIMARY KEY, enqueued_at REAL
@@ -59,6 +60,12 @@ async def db() -> aiosqlite.Connection:
         _db = await aiosqlite.connect(settings.DB_PATH)
         _db.row_factory = aiosqlite.Row
         await _db.executescript(SCHEMA)
+        # lightweight migrations for DBs created before a column existed
+        for col, ddl in (("revisions", "ALTER TABLE runs ADD COLUMN revisions INTEGER DEFAULT 0"),):
+            try:
+                await _db.execute(ddl)
+            except aiosqlite.OperationalError:
+                pass  # column already present
         await _db.commit()
     return _db
 
@@ -197,6 +204,12 @@ async def run_for_issue(issue_number: int) -> dict | None:
     return dict(r) if r else None
 
 
+async def run_by_id(run_id: int) -> dict | None:
+    c = await db()
+    r = await (await c.execute("SELECT * FROM runs WHERE id=?", (run_id,))).fetchone()
+    return dict(r) if r else None
+
+
 async def run_for_pr(pr_url: str) -> dict | None:
     c = await db()
     r = await (await c.execute("SELECT * FROM runs WHERE pr_url=? ORDER BY id DESC LIMIT 1",
@@ -231,7 +244,9 @@ async def metrics() -> dict:
     done = by_state.get("done", 0) + by_state.get("merged", 0)
     terminal = sum(by_state.get(s, 0) for s in TERMINAL)
     prs = (await one("SELECT COUNT(*) n FROM runs WHERE pr_url IS NOT NULL"))["n"]
-    reviews = (await one("SELECT COUNT(*) n FROM runs WHERE review_status='completed'"))["n"]
+    reviews = (await one("SELECT COUNT(*) n FROM runs WHERE review_status IN ('approved','completed')"))["n"]
+    heal = await one("SELECT COALESCE(SUM(revisions),0) rounds,"
+                     " COUNT(CASE WHEN revisions>0 THEN 1 END) revised FROM runs")
     acus = (await one("SELECT COALESCE(SUM(acus),0) s FROM runs"))["s"]
     ttd = (await one("SELECT AVG(finished_at-created_at) a FROM runs"
                      " WHERE state IN ('done','merged') AND finished_at IS NOT NULL"))["a"]
@@ -246,6 +261,8 @@ async def metrics() -> dict:
         "prs_opened": prs,
         "prs_merged": by_state.get("merged", 0),
         "reviews_completed": reviews,
+        "self_heal_rounds": heal["rounds"],
+        "runs_revised": heal["revised"],
         "queue_depth": await queue_depth(),
         "success_rate": round(done / terminal, 3) if terminal else None,
         "avg_minutes_to_done": round(ttd / 60, 1) if ttd else None,

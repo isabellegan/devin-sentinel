@@ -33,8 +33,8 @@ table{width:100%;border-collapse:collapse;background:var(--panel);border:1px sol
 th,td{padding:8px 12px;text-align:left;border-bottom:1px solid var(--line);font-size:12.5px}
 th{font-family:Archivo,sans-serif;font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
 .state{padding:2px 8px;border:1px solid currentColor;font-size:11px;text-transform:uppercase}
-.s-done{color:var(--ok)} .s-pr_open,.s-running,.s-dispatched{color:var(--run)} .s-merged{color:var(--ok);font-weight:600}
-.s-blocked{color:var(--warn)} .s-failed,.s-timeout{color:var(--bad)}
+.s-done{color:var(--ok)} .s-pr_open,.s-running,.s-dispatched,.s-revising{color:var(--run)} .s-merged{color:var(--ok);font-weight:600}
+.s-revising{color:var(--warn);font-weight:600} .s-blocked{color:var(--warn)} .s-failed,.s-timeout{color:var(--bad)}
 #log{background:var(--panel);border:1px solid var(--line);padding:10px 14px;max-height:280px;overflow:auto}
 #log div{padding:3px 0;border-bottom:1px dashed var(--line);font-size:12px;color:var(--muted)}
 #log b{color:var(--ink)} a{color:var(--run)}
@@ -56,6 +56,7 @@ th{font-family:Archivo,sans-serif;font-size:11px;text-transform:uppercase;letter
   <div class="kpi"><div class="n" id="k_ttd">–</div><div class="l">Avg minutes to done</div></div>
   <div class="kpi"><div class="n" id="k_acus">–</div><div class="l">Total ACUs consumed</div></div>
   <div class="kpi"><div class="n" id="k_triage">–</div><div class="l">Routed to human triage</div></div>
+  <div class="kpi"><div class="n" id="k_heal">–</div><div class="l">Self-heal rework rounds</div></div>
   <div class="kpi"><div class="n" id="k_queue">–</div><div class="l">Queued (concurrency cap)</div></div>
 </div>
 <h2>Runs</h2>
@@ -73,7 +74,8 @@ async function refresh(){
   set('f_reviewed',m.reviews_completed); set('f_merged',m.prs_merged);
   set('k_success',m.success_rate===null?'–':Math.round(m.success_rate*100)+'%');
   set('k_ttd',m.avg_minutes_to_done); set('k_acus',m.total_acus);
-  set('k_triage',m.findings_total-m.findings_auto_fixable); set('k_queue',m.queue_depth);
+  set('k_triage',m.findings_total-m.findings_auto_fixable);
+  set('k_heal',m.self_heal_rounds===undefined?'–':m.self_heal_rounds); set('k_queue',m.queue_depth);
   document.getElementById('runs').innerHTML = runs.map(r=>
     `<tr><td>#${r.issue_number}</td><td><span class="state s-${r.state}">${r.state}</span></td>
      <td>${r.pr_url?`<a href="${r.pr_url}">PR</a>`:'–'}</td><td>${r.review_status||'–'}</td><td>${r.acus||0}</td>
